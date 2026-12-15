@@ -84,6 +84,22 @@ function mock_openai_text(string $content): array
     ];
 }
 
+function mock_openai_empty(): array
+{
+    return [
+        'id' => 'chatcmpl-mock',
+        'object' => 'chat.completion',
+        'created' => time(),
+        'model' => 'mock-model',
+        'choices' => [[
+            'index' => 0,
+            'message' => ['role' => 'assistant', 'content' => null, 'reasoning' => 'Модель израсходовала лимит на рассуждения.'],
+            'finish_reason' => 'length',
+        ]],
+        'usage' => ['prompt_tokens' => 10, 'completion_tokens' => 10, 'total_tokens' => 20],
+    ];
+}
+
 function mock_openai_tool(string $name, array $args): array
 {
     return [
@@ -115,6 +131,7 @@ function mock_openai_tool(string $name, array $args): array
 if ($uri === '/__reset' && $method === 'POST') {
     @file_put_contents($stateDir . '/requests.jsonl', '');
     @unlink($stateDir . '/critic_count.txt');
+    @unlink($stateDir . '/copywriter_empty_count.txt');
     array_map('unlink', glob($stateDir . '/uploads/*') ?: []);
     mock_respond(['ok' => true]);
 }
@@ -454,6 +471,15 @@ if ($uri === '/v1/chat/completions' && $method === 'POST') {
         mock_respond(mock_openai_text("# Анализ: тест\n\nANALYST_ARTIFACT\n\n## Главная мысль\nАвтоматизация поддержки повышает скорость ответа.\n\n## Структура документа\n1. **Задача** — боль клиники.\n2. **Решение** — чат-бот."));
     }
     if (str_contains($lastUser, 'РОЛЬ: КОПИРАЙТЕР')) {
+        $emptyMarker = str_contains($lastUser, 'EMPTY_FAIL') || str_contains($lastUser, 'EMPTY_RETRY');
+        if ($emptyMarker) {
+            $counterFile = $stateDir . '/copywriter_empty_count.txt';
+            $count = (int)@file_get_contents($counterFile) + 1;
+            file_put_contents($counterFile, (string)$count);
+            if (str_contains($lastUser, 'EMPTY_FAIL') || $count === 1) {
+                mock_respond(mock_openai_empty());
+            }
+        }
         $revision = 0;
         if (preg_match('/Номер доработки:\s*(\d+)/u', $lastUser, $m)) {
             $revision = (int)$m[1];

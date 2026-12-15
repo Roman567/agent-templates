@@ -84,7 +84,7 @@ final class Pipeline
                     'error' => $e->getMessage(),
                 ]);
                 $job['status'] = 'failed';
-                $job['error'] = $this->friendlyError($phase);
+                $job['error'] = $this->friendlyError($phase, $e);
                 $job['failed_at'] = gmdate('c');
                 $this->store->save($job);
             }
@@ -385,16 +385,46 @@ final class Pipeline
             $options['model'] = $model;
         }
 
-        $response = $this->llm->chat([
+        $messages = [
             ['role' => 'system', 'content' => $system],
             ['role' => 'user', 'content' => $prompt],
-        ], $options);
+        ];
+        $response = $this->llm->chat($messages, $options);
         $content = trim($response['content']);
         if ($role !== 'critic') {
             $content = $this->stripOuterFence($content);
         }
+
+        // Некоторые модели (особенно reasoning) тратят весь max_tokens на рассуждения
+        // и возвращают пустой content. Один раз пробуем с удвоенным лимитом.
         if ($content === '') {
-            throw new \RuntimeException('Роль «' . $role . '» вернула пустой ответ');
+            $finish = (string)($response['finish_reason'] ?? '');
+            $baseTokens = (int)$options['max_tokens'];
+            $retryTokens = min(8000, max($baseTokens * 2, $baseTokens + 1000));
+            if ($retryTokens > $baseTokens) {
+                $this->logger->warning('Роль вернула пустой ответ — повторяем с увеличенным лимитом токенов', [
+                    'role' => $role,
+                    'finish_reason' => $finish,
+                    'max_tokens' => $baseTokens,
+                    'retry_max_tokens' => $retryTokens,
+                ]);
+                $retryOptions = $options;
+                $retryOptions['max_tokens'] = $retryTokens;
+                $response = $this->llm->chat($messages, $retryOptions);
+                $content = trim($response['content']);
+                if ($role !== 'critic') {
+                    $content = $this->stripOuterFence($content);
+                }
+                $finish = (string)($response['finish_reason'] ?? '');
+            }
+        }
+
+        if ($content === '') {
+            $finish = (string)($response['finish_reason'] ?? '');
+            if ($finish === 'length') {
+                throw new \RuntimeException('limit: модель израсходовала лимит токенов на рассуждения и вернула пустой ответ');
+            }
+            throw new \RuntimeException('empty: роль «' . $role . '» вернула пустой ответ');
         }
         return $content;
     }
@@ -553,9 +583,41 @@ final class Pipeline
         return $text;
     }
 
-    private function friendlyError(string $phase): string
+    private function friendlyError(string $phase, \Throwable $e): string
     {
         $label = self::PHASE_LABELS[$phase] ?? $phase;
-        return 'Шаг «' . $label . '» не выполнен. Проверьте ключ и модель LLM в .env, лимиты и лог, затем нажмите «Повторить».';
+        $raw = $e->getMessage();
+        $retry = ' Затем нажмите «Повторить».';
+
+        if (str_starts_with($raw, 'limit:')) {
+            return 'Шаг «' . $label . '» не выполнен: модель израсходовала весь лимит токенов на рассуждения и вернула пустой ответ. '
+                . 'Увеличьте лимит токенов для роли (PIPELINE_*_MAX_TOKENS) или выберите модель без reasoning.' . $retry;
+        }
+        if (str_starts_with($raw, 'empty:')) {
+            return 'Шаг «' . $label . '» не выполнен: модель вернула пустой ответ. Проверьте модель и её лимиты в .env.' . $retry;
+        }
+        if (preg_match('/HTTP\s+(\d{3})/', $raw, $m)) {
+            $code = $m[1];
+            if (in_array($code, ['401', '403'], true)) {
+                return 'Шаг «' . $label . '» не выполнен: LLM отклонил ключ (HTTP ' . $code . '). Проверьте LLM_API_KEY и LLM_BASE_URL.' . $retry;
+            }
+            if ($code === '404') {
+                return 'Шаг «' . $label . '» не выполнен: модель или адрес API не найдены (HTTP 404). Проверьте LLM_MODEL и LLM_BASE_URL.' . $retry;
+            }
+            if ($code === '429') {
+                return 'Шаг «' . $label . '» не выполнен: превышен лимит запросов к LLM (HTTP 429). Подождите или проверьте баланс тарифа.' . $retry;
+            }
+            if ((int)$code >= 500) {
+                return 'Шаг «' . $label . '» не выполнен: LLM-провайдер временно недоступен (HTTP ' . $code . ').' . $retry;
+            }
+            return 'Шаг «' . $label . '» не выполнен: LLM API вернул ошибку HTTP ' . $code . '. Подробности в data/logs/pipeline.log.' . $retry;
+        }
+        if (preg_match('/timed out|timeout|не ответил/i', $raw)) {
+            return 'Шаг «' . $label . '» не выполнен: LLM не ответил вовремя. Увеличьте LLM_TIMEOUT или выберите более быструю модель.' . $retry;
+        }
+        if (preg_match('/Failed to connect|Could not resolve|недоступен/i', $raw)) {
+            return 'Шаг «' . $label . '» не выполнен: нет соединения с LLM API. Проверьте LLM_BASE_URL и доступность провайдера с хостинга.' . $retry;
+        }
+        return 'Шаг «' . $label . '» не выполнен. Проверьте ключ и модель LLM в .env, лимиты и data/logs/pipeline.log.' . $retry;
     }
 }

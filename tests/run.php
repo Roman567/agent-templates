@@ -1025,6 +1025,76 @@ test('Pipeline: полный цикл ролей, доработка крити�
     assertTrue(is_file($jobDir . '/inputs/attachment-1.txt'));
 });
 
+test('Pipeline: пустой ответ reasoning-модели — повтор с увеличенным лимитом и понятная ошибка', function (): void {
+    $base = $GLOBALS['PIPE_BASE'];
+    $cookie = $GLOBALS['PIPE_COOKIE'];
+    $csrf = $GLOBALS['PIPE_CSRF'];
+
+    $createJob = static function (string $topic, string $brief) use ($base, $cookie, $csrf): string {
+        $res = httpReq('POST', $base . '/?action=create', [
+            'headers' => ['Cookie' => $cookie],
+            'multipart' => ['csrf' => $csrf, 'topic' => $topic, 'doc_type' => 'Коммерческое предложение', 'brief' => $brief],
+        ]);
+        assertSame(303, $res['status'], 'не удалось создать задачу: ' . Text::truncate($res['body'], 300));
+        $loc = (string)($res['headers']['location'] ?? '');
+        if (!preg_match('/id=([a-f0-9]{16})/', $loc, $m)) {
+            throw new RuntimeException('В Location нет id: ' . $loc);
+        }
+        return $m[1];
+    };
+    $tick = static function (string $id) use ($base, $cookie, $csrf): array {
+        $res = httpReq('POST', $base . '/?action=tick&id=' . $id, [
+            'headers' => ['Cookie' => $cookie],
+            'form' => ['csrf' => $csrf, 'id' => $id],
+        ]);
+        assertSame(200, $res['status']);
+        $json = json_decode($res['body'], true);
+        return is_array($json) ? $json['job'] : [];
+    };
+
+    // Первый вызов копирайтера возвращает пустой content (как reasoning-модель при нехватке токенов),
+    // повторный — нормальный документ. Задача должна завершиться успешно.
+    mockReset();
+    $retryId = $createJob('EMPTY_RETRY: КП на внедрение чат-бота', 'Сеть клиник из 12 филиалов, бюджет не раскрыт.');
+    $job = [];
+    for ($i = 0; $i < 15; $i++) {
+        $job = $tick($retryId);
+        if (in_array($job['status'] ?? '', ['done', 'failed'], true)) {
+            break;
+        }
+    }
+    assertSame('done', $job['status'] ?? null, 'после повтора задача должна завершиться: ' . (string)($job['error'] ?? ''));
+    assertSame(6, count($job['artifacts'] ?? []));
+    $copyCalls = array_values(array_filter(mockLog('/v1/chat/completions'), static function (array $row): bool {
+        $raw = json_decode((string)$row['raw'], true);
+        $text = json_encode($raw['messages'] ?? [], JSON_UNESCAPED_UNICODE);
+        return is_string($text) && str_contains($text, 'РОЛЬ: КОПИРАЙТЕР') && str_contains($text, 'EMPTY_RETRY');
+    }));
+    assertTrue(count($copyCalls) >= 3, 'ожидались пустой вызов копирайтера, повтор и доработка');
+    $firstReq = json_decode((string)$copyCalls[0]['raw'], true);
+    $secondReq = json_decode((string)$copyCalls[1]['raw'], true);
+    assertTrue((int)($secondReq['max_tokens'] ?? 0) > (int)($firstReq['max_tokens'] ?? 0), 'на повторе должен увеличиваться max_tokens');
+
+    // Если модель всегда возвращает пустой ответ — задача падает с понятным сообщением, а не с пустым документом.
+    mockReset();
+    $failId = $createJob('EMPTY_FAIL: КП на внедрение чат-бота', 'Сеть клиник из 12 филиалов, бюджет не раскрыт.');
+    $job = [];
+    for ($i = 0; $i < 15; $i++) {
+        $job = $tick($failId);
+        if (in_array($job['status'] ?? '', ['done', 'failed'], true)) {
+            break;
+        }
+    }
+    assertSame('failed', $job['status'] ?? null);
+    assertSame('copywriter', $job['phase'] ?? null);
+    $error = (string)($job['error'] ?? '');
+    assertContains('пустой ответ', $error);
+    assertContains('лимит токенов', $error);
+    assertContains('PIPELINE_*_MAX_TOKENS', $error);
+    assertSame(2, count($job['artifacts'] ?? []));
+    assertTrue(!is_file($GLOBALS['PIPE_DATA'] . '/jobs/' . $failId . '/final/document.md'), 'пустой документ не должен сохраняться как готовый');
+});
+
 // ====================================================================== summary
 echo "\nИтого: {$passed} успешно, {$failed} с ошибками.\n";
 if ($failed > 0) {
