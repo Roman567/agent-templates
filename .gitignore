@@ -1,0 +1,31 @@
+# Секреты и локальные конфиги
+.env
+.env.*
+!.env.example
+**/.env
+**/.env.*
+!**/.env.example
+**/config.php
+
+# Данные и логи агентов
+**/data/
+*.sqlite
+*.sqlite-*
+*.db
+*.log
+*.lock
+**/uploads/
+**/reports/
+**/jobs/
+
+# Тесты и временные файлы
+tests/tmp/
+.phpunit.result.cache
+*.tmp
+*.swp
+
+# Системный мусор
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

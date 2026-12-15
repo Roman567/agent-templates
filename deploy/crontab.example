@@ -1,0 +1,11 @@
+# Пример cron-задач для host-o (Reg.ru). Замените /var/www/EXAMPLE/data
+# на абсолютный путь домашнего каталога хостинга (обычно /var/www/uXXXXXXX/data).
+# Узнать путь: ssh hosting 'echo ~'
+
+# Обслуживание Telegram-ассистента: чистка временных фото/голоса и старой истории.
+17 * * * * /usr/bin/php /var/www/EXAMPLE/data/agent-templates/telegram-assistant/bin/cron.php >> /var/www/EXAMPLE/data/agent-templates/telegram-assistant/data/logs/cron.log 2>&1
+
+# Ежедневный RSS-дайджест (время — по часовому поясу сервера; проверьте `date` на хостинге).
+15 8 * * * /usr/bin/php /var/www/EXAMPLE/data/agent-templates/rss-digest/bin/run.php >> /var/www/EXAMPLE/data/agent-templates/rss-digest/data/logs/cron.log 2>&1
+
+# Ролевой конвейер в cron не нужен: шаги выполняются по запросам страницы задачи.
